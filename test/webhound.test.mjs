@@ -11,6 +11,7 @@ import {
 	WebhoundInputError,
 } from '../dist/nodes/Webhound/webhoundParameters.js';
 import {
+	callWebhoundTool,
 	extractToolResult,
 	parseMcpEnvelope,
 	parseSseEnvelope,
@@ -49,6 +50,7 @@ function createExecutionContext({
 	secret = 'wh_test_user',
 	continueOnFail = false,
 	inputItems = [{ json: { input: true } }],
+	parameterResolver,
 }) {
 	let requestCount = 0;
 	let seenRequest;
@@ -56,8 +58,12 @@ function createExecutionContext({
 	const context = {
 		getInputData: () => inputItems,
 		getCredentials: async () => ({ webhoundKey: secret }),
-		getNodeParameter: (name, _itemIndex, fallback) =>
-			Object.prototype.hasOwnProperty.call(values, name) ? values[name] : fallback,
+		getNodeParameter: (name, itemIndex, fallback) =>
+			parameterResolver
+				? parameterResolver({ name, itemIndex, fallback, values })
+				: Object.prototype.hasOwnProperty.call(values, name)
+					? values[name]
+					: fallback,
 		getNode: () => ({ name: 'Webhound', type: 'webhound', typeVersion: 1, position: [0, 0] }),
 		continueOnFail: () => continueOnFail,
 		helpers: {
@@ -423,5 +429,337 @@ test('read actions map to the expected MCP tools', () => {
 			TEST_NODE,
 		).toolName,
 		'webhound_help',
+	);
+});
+
+test('missing credentials and unsupported operations fail before a request', async () => {
+	const missing = createExecutionContext({
+		secret: '   ',
+		response: new Error('network should not be called'),
+	});
+	await assert.rejects(Webhound.prototype.execute.call(missing.context), /WEBHOUND_KEY is missing/);
+	assert.equal(missing.requestCount, 0);
+
+	const unsupported = createExecutionContext({
+		operation: 'notARealOperation',
+		response: new Error('network should not be called'),
+	});
+	await assert.rejects(
+		Webhound.prototype.execute.call(unsupported.context),
+		/Unsupported operation: notARealOperation/,
+	);
+	assert.equal(unsupported.requestCount, 0);
+});
+
+test('continue-on-fail returns safe paired errors and keeps processing read items', async () => {
+	const secret = 'wh_do_not_return';
+	const unsupported = createExecutionContext({
+		operation: 'notARealOperation',
+		secret,
+		continueOnFail: true,
+		response: new Error('network should not be called'),
+	});
+	const [unsupportedItems] = await Webhound.prototype.execute.call(unsupported.context);
+	assert.deepEqual(unsupportedItems, [
+		{
+			json: { error: 'Unsupported operation: notARealOperation' },
+			pairedItem: { item: 0 },
+		},
+	]);
+
+	const batch = createExecutionContext({
+		operation: 'account',
+		inputItems: [{ json: { first: true } }, { json: { second: true } }],
+		response: (options) =>
+			sseToolResponse(options.body.id, { request_number: Number(options.body.id.endsWith('-1')) + 1 }),
+	});
+	const [batchItems] = await Webhound.prototype.execute.call(batch.context);
+	assert.equal(batch.requestCount, 2);
+	assert.deepEqual(batchItems.map(({ pairedItem }) => pairedItem), [{ item: 0 }, { item: 1 }]);
+	assert.deepEqual(batchItems.map(({ json }) => json.request_number), [1, 2]);
+});
+
+test('per-item spend guard and unknown exceptions are contained by continue-on-fail', async () => {
+	const inputItems = [{ json: { first: true } }, { json: { second: true } }];
+	const changingOperation = createExecutionContext({
+		inputItems,
+		continueOnFail: true,
+		response: (options) => sseToolResponse(options.body.id, { credits: 10 }),
+		parameterResolver: ({ name, itemIndex, fallback, values }) => {
+			if (name === 'operation') return itemIndex === 0 ? 'account' : 'startReport';
+			return Object.prototype.hasOwnProperty.call(values, name) ? values[name] : fallback;
+		},
+	});
+	const [guardedItems] = await Webhound.prototype.execute.call(changingOperation.context);
+	assert.equal(changingOperation.requestCount, 1);
+	assert.equal(guardedItems[0].json.credits, 10);
+	assert.match(guardedItems[1].json.error, /require exactly one input item/);
+
+	const unknownError = createExecutionContext({
+		inputItems,
+		continueOnFail: true,
+		response: (options) => sseToolResponse(options.body.id, { credits: 10 }),
+		parameterResolver: ({ name, itemIndex, fallback, values }) => {
+			if (name === 'operation' && itemIndex === 1) throw new Error('must not escape');
+			return Object.prototype.hasOwnProperty.call(values, name) ? values[name] : fallback;
+		},
+	});
+	const [safeItems] = await Webhound.prototype.execute.call(unknownError.context);
+	assert.equal(safeItems[1].json.error, 'Webhound action failed.');
+});
+
+test('start inputs validate prompts, finite budgets, optional fields, and schema objects', () => {
+	for (const budget of ['5', Number.NaN, Number.POSITIVE_INFINITY]) {
+		assert.throws(
+			() => prepareWebhoundCall('startReport', {
+				prompt: 'A valid research prompt',
+				budget,
+				confirm_spend: true,
+			}, TEST_NODE),
+			/dollar amount from 1 to 500/,
+		);
+	}
+	for (const budget of [-1, 0, 500.01]) {
+		assert.throws(
+			() => prepareWebhoundCall('startReport', {
+				prompt: 'A valid research prompt',
+				budget,
+				confirm_spend: true,
+			}, TEST_NODE),
+			/between \$1 and \$500/,
+		);
+	}
+	assert.throws(
+		() => prepareWebhoundCall('startReport', {
+			prompt: 'short',
+			budget: 5,
+			confirm_spend: true,
+		}, TEST_NODE),
+		/at least 8 characters/,
+	);
+
+	const report = prepareWebhoundCall('startReport', {
+		prompt: '  A properly scoped research prompt.  ',
+		budget: 500,
+		confirm_spend: true,
+		title: '  Evidence review  ',
+		outputInstructions: '  Use a table.  ',
+	}, TEST_NODE);
+	assert.deepEqual(report.arguments, {
+		prompt: 'A properly scoped research prompt.',
+		budget: 500,
+		enable_checkpoints: false,
+		use_free_run_when_available: true,
+		title: 'Evidence review',
+		output_instructions: 'Use a table.',
+	});
+
+	for (const schemaJson of ['null', '[]', '"string"']) {
+		assert.throws(
+			() => prepareWebhoundCall('startDataset', {
+				prompt: 'A properly scoped dataset prompt.',
+				budget: 5,
+				confirm_spend: true,
+				schemaJson,
+			}, TEST_NODE),
+			/JSON object/,
+		);
+	}
+});
+
+test('watch and read parameters enforce bounds and apply documented defaults', () => {
+	for (const waitSeconds of [undefined, '0', 1.5, -1, 111]) {
+		assert.throws(
+			() => prepareWebhoundCall('watchWait', {
+				sessionId: 'session-123',
+				waitSeconds,
+				pollIntervalSeconds: 10,
+			}, TEST_NODE),
+			/waitSeconds must be a whole number/,
+		);
+	}
+	for (const pollIntervalSeconds of [undefined, 2, 3.5, 31]) {
+		assert.throws(
+			() => prepareWebhoundCall('watchWait', {
+				sessionId: 'session-123',
+				waitSeconds: 1,
+				pollIntervalSeconds,
+			}, TEST_NODE),
+			/pollIntervalSeconds must be a whole number/,
+		);
+	}
+	assert.throws(
+		() => prepareWebhoundCall('getOutput', { sessionId: '   ' }, TEST_NODE),
+		/sessionId is required/,
+	);
+
+	assert.deepEqual(
+		prepareWebhoundCall('getOutput', {
+			sessionId: ' session-123 ',
+			documentName: ' Final ',
+		}, TEST_NODE).arguments,
+		{
+			session_id: 'session-123',
+			kind: 'auto',
+			select: 'output',
+			allow_partial: false,
+			doc_name: 'Final',
+		},
+	);
+	assert.deepEqual(
+		prepareWebhoundCall('getEvidencePack', { sessionId: 'session-123' }, TEST_NODE).arguments,
+		{
+			session_id: 'session-123',
+			kind: 'auto',
+			include_working_docs: true,
+			include_claims: true,
+			include_sources: true,
+			allow_partial: false,
+		},
+	);
+	assert.deepEqual(prepareWebhoundCall('help', {}, TEST_NODE).arguments, { topic: 'overview' });
+});
+
+test('SSE parsing ignores progress noise, supports multiline data, and selects the final envelope', () => {
+	const body = [
+		'data:',
+		'',
+		'data: [DONE]',
+		'',
+		'data: not-json',
+		'',
+		'data: null',
+		'',
+		'data: {"jsonrpc":"2.0","id":"progress"}',
+		'',
+		'data: {"jsonrpc":"2.0",',
+		'data: "id":"final","result":{"structuredContent":{"done":true}}}',
+		'',
+	].join('\n');
+	assert.equal(parseSseEnvelope(body, TEST_NODE).id, 'final');
+	assert.throws(() => parseSseEnvelope('event: ping\ndata: [DONE]\n\n', TEST_NODE), /no complete/);
+
+	const errorEnvelope = parseSseEnvelope(
+		'data: {"id":"first","result":{}}\n\ndata: {"id":"last","error":{"code":1}}\n\n',
+		TEST_NODE,
+	);
+	assert.equal(errorEnvelope.id, 'last');
+});
+
+test('MCP parsing accepts records and SSE while rejecting malformed envelopes', () => {
+	const envelope = { jsonrpc: '2.0', id: 'request-1', result: {} };
+	assert.equal(parseMcpEnvelope(envelope, '', TEST_NODE), envelope);
+	assert.deepEqual(
+		parseMcpEnvelope(`event: message\ndata: ${JSON.stringify(envelope)}\n\n`, 'TEXT/EVENT-STREAM', TEST_NODE),
+		envelope,
+	);
+	assert.deepEqual(
+		parseMcpEnvelope(`prefix\ndata: ${JSON.stringify(envelope)}\n\n`, '', TEST_NODE),
+		envelope,
+	);
+	assert.throws(() => parseMcpEnvelope('{bad-json}', '', TEST_NODE), /invalid JSON/);
+	assert.throws(() => parseMcpEnvelope('[]', '', TEST_NODE), /invalid JSON-RPC envelope/);
+});
+
+test('tool result extraction checks IDs, errors, fallbacks, summaries, and redaction', () => {
+	assert.throws(
+		() => extractToolResult({ id: 'wrong', result: {} }, 'right', 'secret', 'tool', TEST_NODE),
+		/mismatched response/,
+	);
+	assert.throws(
+		() => extractToolResult({}, 'request', 'secret', 'tool', TEST_NODE),
+		/no tool result/,
+	);
+	assert.throws(
+		() => extractToolResult({ error: {} }, 'request', 'secret', 'tool', TEST_NODE),
+		/MCP error \(unknown\): Unknown MCP error/,
+	);
+	assert.throws(
+		() => extractToolResult({ result: { isError: true, content: [] } }, 'request', 'secret', 'tool', TEST_NODE),
+		/Webhound rejected the tool call/,
+	);
+	assert.throws(
+		() => extractToolResult({
+			result: { isError: true, content: [{ type: 'text', text: 'bad secret' }] },
+		}, 'request', 'secret', 'tool', TEST_NODE),
+		(error) => !error.message.includes('secret') && error.message.includes('[REDACTED]'),
+	);
+
+	const content = [
+		null,
+		{ type: 'image', text: 'ignored' },
+		{ type: 'text', text: '' },
+		{ type: 'text', text: 'Line one' },
+		{ type: 'text', text: 'Line two' },
+	];
+	const fallback = extractToolResult({ id: null, result: { content } }, 'request', '', 'tool_name', TEST_NODE);
+	assert.equal(fallback.summary, 'Line one\nLine two');
+	assert.deepEqual(fallback.structuredContent, { content });
+	assert.deepEqual(
+		extractToolResult({ result: { structuredContent: {} } }, 'request', '', 'tool_name', TEST_NODE),
+		{ summary: 'tool_name completed.', structuredContent: {} },
+	);
+	assert.equal(redactSecret('unchanged', ''), 'unchanged');
+	assert.equal(redactSecret('secret/secret', 'secret'), '[REDACTED]/[REDACTED]');
+});
+
+test('transport maps every HTTP failure class without retrying', async () => {
+	const cases = [
+		[301, /unexpected redirect/],
+		[401, /rejected WEBHOUND_KEY/],
+		[403, /rejected WEBHOUND_KEY/],
+		[429, /rate-limiting/],
+		[500, /temporarily unavailable \(HTTP 500\)/],
+		[418, /rejected the request \(HTTP 418\)/],
+		[202, /unexpected HTTP 202/],
+	];
+	for (const [statusCode, pattern] of cases) {
+		const execution = createExecutionContext({ response: { body: '{}', statusCode } });
+		await assert.rejects(
+			callWebhoundTool.call(execution.context, 'webhound_account', {}, 0, 'wh_test'),
+			pattern,
+		);
+		assert.equal(execution.requestCount, 1);
+	}
+});
+
+test('transport accepts 200 defaults and 201 JSON while pinning safe request options', async () => {
+	const defaultStatus = createExecutionContext({
+		response: (options) => ({
+			body: {
+				id: options.body.id,
+				result: { structuredContent: { credits: 12 } },
+			},
+			statusCode: Number.NaN,
+		}),
+	});
+	const first = await callWebhoundTool.call(
+		defaultStatus.context,
+		'webhound_account',
+		{},
+		0,
+		'wh_test',
+	);
+	assert.equal(first.structuredContent.credits, 12);
+	assert.equal(defaultStatus.seenRequest.method, 'POST');
+	assert.equal(defaultStatus.seenRequest.ignoreHttpStatusErrors, true);
+	assert.equal(defaultStatus.seenRequest.returnFullResponse, true);
+	assert.equal(defaultStatus.seenRequest.json, false);
+	assert.equal(defaultStatus.seenRequest.headers.Authorization, 'Bearer wh_test');
+	assert.match(defaultStatus.seenRequest.headers['User-Agent'], /^n8n-nodes-webhound\//);
+
+	const created = createExecutionContext({
+		response: (options) => ({
+			body: JSON.stringify({
+				id: options.body.id,
+				result: { content: [{ type: 'text', text: 'Created.' }], structuredContent: { ok: true } },
+			}),
+			headers: { 'Content-Type': 'application/json' },
+			statusCode: 201,
+		}),
+	});
+	assert.equal(
+		(await callWebhoundTool.call(created.context, 'webhound_account', {}, 0, 'wh_test')).summary,
+		'Created.',
 	);
 });

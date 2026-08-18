@@ -98,12 +98,12 @@ The node returns Webhound's structured response as the n8n item JSON and adds `m
 pnpm install --frozen-lockfile
 pnpm lint
 pnpm typecheck
-pnpm test
-pnpm audit --audit-level high
+pnpm test:coverage
+pnpm audit --prod --audit-level high
 pnpm pack --dry-run
 ```
 
-No live Webhound key is required by the unit tests. They use mocked n8n request helpers and assert that secrets are redacted, redirects are rejected, spend confirmation is checked before the network, and failed starts are not retried.
+No live Webhound key is required by the unit tests. They use mocked n8n request helpers and assert that secrets are redacted, redirects are rejected, spend confirmation is checked before the network, and failed starts are not retried. The coverage command enforces 100% line and function coverage and at least 93% branch coverage across the built node and credential modules.
 
 ## Resources
 
